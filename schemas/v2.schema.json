@@ -1,0 +1,16 @@
+﻿{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "IoT Sensor Event V2",
+  "type": "object",
+  "additionalProperties": true,
+  "properties": {
+    "schema_version": {"const": "2.0"},
+    "deviceId": {"type": "string", "minLength": 1},
+    "timestamp": {"type": "string", "format": "date-time"},
+    "temperature_c": {"type": ["string", "number"]},
+    "humidity_pct": {"type": ["string", "number"], "minimum": 0, "maximum": 100},
+    "battery_level": {"type": ["string", "number"]},
+    "firmware_version": {"type": "string"}
+  },
+  "required": ["schema_version", "deviceId", "timestamp", "temperature_c", "humidity_pct"]
+}

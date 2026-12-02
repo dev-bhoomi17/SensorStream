@@ -1,0 +1,28 @@
+﻿{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "IoT Sensor Event V3",
+  "type": "object",
+  "additionalProperties": true,
+  "properties": {
+    "schema_version": {"const": "3.0"},
+    "device": {
+      "type": "object",
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "firmware": {"type": "string"}
+      },
+      "required": ["id"]
+    },
+    "timestamp_ms": {"type": "integer", "minimum": 0},
+    "metrics": {
+      "type": "object",
+      "properties": {
+        "temperature_c": {"type": "number"},
+        "humidity_pct": {"type": "number", "minimum": 0, "maximum": 100},
+        "pressure_hpa": {"type": "number"}
+      },
+      "required": ["temperature_c", "humidity_pct"]
+    }
+  },
+  "required": ["schema_version", "device", "timestamp_ms", "metrics"]
+}
