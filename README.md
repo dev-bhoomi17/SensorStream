@@ -2,6 +2,20 @@
 
 \# SensorStream
 
+
+## Public Dashboard
+
+**[Open SensorStream Dashboard](https://sensorstream-am9pf6ysryyjwyez5dghd2.streamlit.app/)**
+
+The public Streamlit demonstration showcases sensor analytics,
+schema evolution, data quality monitoring and pipeline alerts.
+
+**Demo data notice:** The hosted dashboard uses simulated
+sensor events. It is not connected to the local Kafka pipeline.
+The complete ingestion pipeline can be run locally.
+
+---
+
 \### Real-Time IoT Data Ingestion \& Schema Drift Management Pipeline
 
 
