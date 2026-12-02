@@ -1,16 +1,10 @@
 
 """
-SensorStream - Interactive Monitoring Dashboard
+SensorStream - Real-Time Monitoring Dashboard
 
-Features:
-- Pipeline overview
-- Sensor analytics
-- Schema version distribution
-- Temperature and humidity trends
-- Data quality monitoring
-- Quarantine records
-- Structured alert monitoring
-- Recent sensor events
+The consumer writes to DuckDB and exports Parquet snapshots.
+The dashboard reads Parquet through an in-memory DuckDB connection,
+avoiding conflicts with the consumer's database writer process.
 """
 
 import json
@@ -29,6 +23,10 @@ import streamlit as st
 BASE_DIR = Path(__file__).resolve().parent.parent
 
 DATABASE_FILE = BASE_DIR / "data" / "sensorstream.duckdb"
+
+PARQUET_FILE = (
+    BASE_DIR / "data" / "processed" / "sensor_readings.parquet"
+)
 
 METRICS_FILE = BASE_DIR / "logs" / "ingestion_metrics.json"
 
@@ -52,7 +50,7 @@ st.set_page_config(
 
 
 # ==================================================
-# STYLING
+# CUSTOM STYLING
 # ==================================================
 
 st.markdown("""
@@ -111,49 +109,58 @@ def load_jsonl_file(path):
     if not path.exists():
         return records
 
-    with path.open(
-        encoding="utf-8"
-    ) as file:
+    try:
 
-        for line in file:
+        with path.open(
+            encoding="utf-8"
+        ) as file:
 
-            try:
-                records.append(json.loads(line))
+            for line in file:
 
-            except json.JSONDecodeError:
-                continue
+                try:
+                    records.append(json.loads(line))
+
+                except json.JSONDecodeError:
+                    continue
+
+    except OSError:
+        pass
 
     return records
 
 
 def load_warehouse():
 
-    if not DATABASE_FILE.exists():
+    """
+    Read the latest Parquet snapshot instead of opening
+    the DuckDB database file used by the Kafka consumer.
+    """
+
+    if not PARQUET_FILE.exists():
         return pd.DataFrame()
 
-    with duckdb.connect(
-        str(DATABASE_FILE),
-        read_only=True
-    ) as connection:
+    connection = duckdb.connect(database=":memory:")
 
-        table_exists = connection.execute("""
-            SELECT COUNT(*)
-            FROM information_schema.tables
-            WHERE table_name = 'sensor_readings'
-        """).fetchone()[0]
+    try:
 
-        if not table_exists:
-            return pd.DataFrame()
-
-        return connection.execute("""
+        readings = connection.execute(
+            """
             SELECT *
-            FROM sensor_readings
+            FROM read_parquet(?)
             ORDER BY event_timestamp DESC
-        """).df()
+            """,
+            [str(PARQUET_FILE)]
+        ).df()
+
+        return readings
+
+    finally:
+
+        connection.close()
 
 
 # ==================================================
-# LOAD ALL DATA
+# LOAD PROJECT DATA
 # ==================================================
 
 metrics = load_json_file(METRICS_FILE)
@@ -162,7 +169,21 @@ quarantine = load_jsonl_file(QUARANTINE_FILE)
 
 alerts = load_jsonl_file(ALERT_FILE)
 
-readings = load_warehouse()
+try:
+
+    readings = load_warehouse()
+
+except (duckdb.Error, OSError) as error:
+
+    readings = pd.DataFrame()
+
+    st.warning(
+        "The Parquet snapshot is currently unavailable. "
+        "The consumer may be refreshing it. "
+        "Refresh the dashboard again. "
+        f"Details: {error}"
+    )
+
 
 # Sort alerts newest first
 alerts = sorted(
@@ -237,6 +258,7 @@ with header_right:
         "↻ Refresh Dashboard",
         use_container_width=True
     ):
+
         st.rerun()
 
 st.divider()
@@ -252,12 +274,16 @@ st.sidebar.caption("PIPELINE MONITOR")
 
 st.sidebar.markdown("### System information")
 
-st.sidebar.success("Kafka pipeline configured")
-
 st.sidebar.success(
     "DuckDB warehouse available"
     if DATABASE_FILE.exists()
     else "Warehouse not initialized"
+)
+
+st.sidebar.success(
+    "Parquet snapshot available"
+    if PARQUET_FILE.exists()
+    else "Waiting for Parquet export"
 )
 
 st.sidebar.info(
@@ -331,7 +357,7 @@ col4.metric(
 
 st.caption(
     "Stored records and quarantine counts are cumulative. "
-    "Consumer statistics below represent the latest run."
+    "Consumer statistics represent its latest run."
 )
 
 

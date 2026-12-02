@@ -1,19 +1,22 @@
 
 """
-SensorStream - Real-Time Streaming Consumer
+SensorStream - Continuous Real-Time Streaming Consumer
 
 Features:
-- Kafka message consumption
-- Versioned JSON schema validation
+- Continuous Kafka consumption
+- Versioned JSON Schema validation
 - Schema drift detection
 - Field normalization and type casting
 - Data quality validation
 - Temperature enrichment
 - DuckDB analytics storage
-- Parquet export
+- Atomic Parquet snapshots
 - Invalid event quarantine
-- Structured alert generation
-- Ingestion metrics
+- Structured alerts
+- Live ingestion metrics
+- Manual Kafka offset management
+- Graceful shutdown
+- Bounded processing for tests
 """
 
 import argparse
@@ -64,9 +67,11 @@ LOG_FILE = BASE_DIR / "logs" / "pipeline.log"
 
 METRICS_FILE = BASE_DIR / "logs" / "ingestion_metrics.json"
 
+EXPORT_EVERY = 10
+
 
 # ==================================================
-# DATA QUALITY ERROR
+# CUSTOM ERRORS
 # ==================================================
 
 class DataQualityError(ValueError):
@@ -122,9 +127,7 @@ def normalize_timestamp(value):
         )
 
         if parsed.tzinfo is None:
-            raise ValueError(
-                "Timestamp has no timezone."
-            )
+            raise ValueError("Timestamp has no timezone.")
 
         return parsed.astimezone(
             timezone.utc
@@ -142,14 +145,10 @@ def normalize_timestamp_ms(value):
     try:
 
         if isinstance(value, bool) or not isinstance(value, int):
-            raise ValueError(
-                "Timestamp must be an integer."
-            )
+            raise ValueError("Timestamp must be an integer.")
 
         if value < 0:
-            raise ValueError(
-                "Timestamp cannot be negative."
-            )
+            raise ValueError("Timestamp cannot be negative.")
 
         parsed = datetime.fromtimestamp(
             value / 1000,
@@ -166,7 +165,7 @@ def normalize_timestamp_ms(value):
 
 
 # ==================================================
-# NUMERIC CONVERSION AND VALIDATION
+# NUMERIC VALIDATION
 # ==================================================
 
 def normalize_number(
@@ -177,7 +176,6 @@ def normalize_number(
 ):
 
     try:
-
         number = float(value)
 
     except (ValueError, TypeError, OverflowError) as error:
@@ -195,15 +193,15 @@ def normalize_number(
     if minimum is not None and number < minimum:
 
         raise DataQualityError(
-            f"{field} is below the allowed minimum "
-            f"of {minimum}. Received: {number}"
+            f"{field} is below minimum {minimum}. "
+            f"Received: {number}"
         )
 
     if maximum is not None and number > maximum:
 
         raise DataQualityError(
-            f"{field} exceeds the allowed maximum "
-            f"of {maximum}. Received: {number}"
+            f"{field} exceeds maximum {maximum}. "
+            f"Received: {number}"
         )
 
     return round(number, 2)
@@ -215,7 +213,6 @@ def normalize_number(
 
 def normalize_event(event, version, message):
 
-    # V1: Original flat structure
     if version == "1.0":
 
         device_id = event["device_id"]
@@ -227,22 +224,21 @@ def normalize_event(event, version, message):
         temperature = normalize_number(
             event["temperature"],
             "temperature",
-            minimum=-80,
-            maximum=100
+            -80,
+            100
         )
 
         humidity = normalize_number(
             event["humidity"],
             "humidity",
-            minimum=0,
-            maximum=100
+            0,
+            100
         )
 
         pressure = None
         battery = None
         firmware = None
 
-    # V2: Renamed fields and string measurements
     elif version == "2.0":
 
         device_id = event["deviceId"]
@@ -254,15 +250,15 @@ def normalize_event(event, version, message):
         temperature = normalize_number(
             event["temperature_c"],
             "temperature_c",
-            minimum=-80,
-            maximum=100
+            -80,
+            100
         )
 
         humidity = normalize_number(
             event["humidity_pct"],
             "humidity_pct",
-            minimum=0,
-            maximum=100
+            0,
+            100
         )
 
         pressure = None
@@ -271,8 +267,8 @@ def normalize_event(event, version, message):
             normalize_number(
                 event["battery_level"],
                 "battery_level",
-                minimum=0,
-                maximum=100
+                0,
+                100
             )
             if event.get("battery_level") is not None
             else None
@@ -280,7 +276,6 @@ def normalize_event(event, version, message):
 
         firmware = event.get("firmware_version")
 
-    # V3: Nested structure and additional metrics
     elif version == "3.0":
 
         device = event["device"]
@@ -295,23 +290,23 @@ def normalize_event(event, version, message):
         temperature = normalize_number(
             metrics["temperature_c"],
             "temperature_c",
-            minimum=-80,
-            maximum=100
+            -80,
+            100
         )
 
         humidity = normalize_number(
             metrics["humidity_pct"],
             "humidity_pct",
-            minimum=0,
-            maximum=100
+            0,
+            100
         )
 
         pressure = (
             normalize_number(
                 metrics["pressure_hpa"],
                 "pressure_hpa",
-                minimum=300,
-                maximum=1200
+                300,
+                1200
             )
             if metrics.get("pressure_hpa") is not None
             else None
@@ -328,27 +323,14 @@ def normalize_event(event, version, message):
 
     if not isinstance(device_id, str) or not device_id.strip():
 
-        raise DataQualityError(
-            "Invalid device ID."
-        )
-
-    temperature_f = round(
-        (temperature * 9 / 5) + 32,
-        2
-    )
-
-    event_id = str(
-        event.get("event_id")
-        or f"{message.topic}-{message.partition}-{message.offset}"
-    )
-
-    ingestion_timestamp = datetime.now(
-        timezone.utc
-    ).isoformat()
+        raise DataQualityError("Invalid device ID.")
 
     return {
 
-        "event_id": event_id,
+        "event_id": str(
+            event.get("event_id")
+            or f"{message.topic}-{message.partition}-{message.offset}"
+        ),
 
         "schema_version": version,
 
@@ -358,7 +340,10 @@ def normalize_event(event, version, message):
 
         "temperature_c": temperature,
 
-        "temperature_f": temperature_f,
+        "temperature_f": round(
+            (temperature * 9 / 5) + 32,
+            2
+        ),
 
         "humidity_pct": humidity,
 
@@ -368,7 +353,9 @@ def normalize_event(event, version, message):
 
         "firmware_version": firmware,
 
-        "ingestion_timestamp": ingestion_timestamp,
+        "ingestion_timestamp": datetime.now(
+            timezone.utc
+        ).isoformat(),
 
         "kafka_topic": message.topic,
 
@@ -379,7 +366,7 @@ def normalize_event(event, version, message):
 
 
 # ==================================================
-# DUCKDB INITIALIZATION
+# DUCKDB
 # ==================================================
 
 def initialize_warehouse(connection):
@@ -446,7 +433,7 @@ def store_record(connection, record):
 
 
 # ==================================================
-# QUARANTINE AND ALERT GENERATION
+# QUARANTINE AND ALERTS
 # ==================================================
 
 def quarantine_event(
@@ -486,15 +473,11 @@ def quarantine_event(
     ) as file:
 
         file.write(
-            json.dumps(
-                rejected_record,
-                ensure_ascii=False
-            ) + "\n"
+            json.dumps(rejected_record) + "\n"
         )
 
         file.flush()
 
-    # Generate structured error alert
     emit_alert(
         alert_type=category.upper(),
         severity="ERROR",
@@ -508,7 +491,7 @@ def quarantine_event(
 
 
 # ==================================================
-# KAFKA OFFSET COMMIT
+# KAFKA OFFSET MANAGEMENT
 # ==================================================
 
 def commit_message(consumer, message):
@@ -529,7 +512,7 @@ def commit_message(consumer, message):
 
 
 # ==================================================
-# PARQUET EXPORT
+# PARQUET SNAPSHOTS
 # ==================================================
 
 def export_parquet(connection, logger):
@@ -539,80 +522,181 @@ def export_parquet(connection, logger):
         exist_ok=True
     )
 
-    row_count = connection.execute(
+    count = connection.execute(
         "SELECT COUNT(*) FROM sensor_readings"
     ).fetchone()[0]
 
-    if row_count == 0:
-
-        logger.warning(
-            "No analytics records available for Parquet export."
-        )
-
+    if count == 0:
         return
 
-    PARQUET_FILE.unlink(missing_ok=True)
-
-    output_path = (
-        PARQUET_FILE.as_posix().replace("'", "''")
+    temporary_file = PARQUET_FILE.with_name(
+        "sensor_readings.tmp.parquet"
     )
+
+    temporary_file.unlink(missing_ok=True)
 
     connection.execute(
         f"""
         COPY sensor_readings
-        TO '{output_path}'
+        TO '{temporary_file.as_posix()}'
         (FORMAT PARQUET, COMPRESSION ZSTD)
         """
     )
 
+    temporary_file.replace(PARQUET_FILE)
+
     logger.info(
-        "Parquet export completed: %s rows -> %s",
-        row_count,
-        PARQUET_FILE
+        "Parquet snapshot exported: %s rows",
+        count
     )
 
 
 # ==================================================
-# INGESTION METRICS
+# METRICS
 # ==================================================
 
 def save_metrics(
     metrics,
     schema_counts,
-    rejection_counts
+    rejection_counts,
+    status="running"
 ):
 
-    metrics["schema_versions"] = dict(
-        schema_counts
-    )
+    metrics["schema_versions"] = dict(schema_counts)
 
     metrics["rejection_categories"] = dict(
         rejection_counts
     )
 
-    metrics["run_finished_at"] = datetime.now(
+    metrics["run_status"] = status
+
+    metrics["run_last_updated_at"] = datetime.now(
         timezone.utc
     ).isoformat()
+
+    if status != "running":
+
+        metrics["run_finished_at"] = datetime.now(
+            timezone.utc
+        ).isoformat()
+
+    else:
+
+        metrics.pop("run_finished_at", None)
 
     METRICS_FILE.parent.mkdir(
         parents=True,
         exist_ok=True
     )
 
-    METRICS_FILE.write_text(
+    temporary_file = METRICS_FILE.with_suffix(".tmp")
+
+    temporary_file.write_text(
         json.dumps(metrics, indent=4),
         encoding="utf-8"
     )
 
+    temporary_file.replace(METRICS_FILE)
+
 
 # ==================================================
-# MAIN STREAMING CONSUMER
+# REJECT MESSAGE
+# ==================================================
+
+def reject_message(
+    consumer,
+    message,
+    raw_payload,
+    category,
+    reason,
+    metrics,
+    schema_counts,
+    rejection_counts,
+    logger
+):
+
+    quarantine_event(
+        message,
+        raw_payload,
+        category,
+        reason
+    )
+
+    rejection_counts[category] += 1
+    metrics["rejected"] += 1
+
+    logger.error(
+        "%s at offset %s: %s",
+        category.upper(),
+        message.offset,
+        reason
+    )
+
+    commit_message(consumer, message)
+
+    save_metrics(
+        metrics,
+        schema_counts,
+        rejection_counts
+    )
+
+
+# ==================================================
+# SUMMARY
+# ==================================================
+
+def log_summary(
+    metrics,
+    schema_counts,
+    rejection_counts,
+    logger
+):
+
+    logger.info("=" * 55)
+    logger.info("INGESTION SUMMARY")
+    logger.info("=" * 55)
+
+    logger.info(
+        "Total consumed : %s",
+        metrics["total_consumed"]
+    )
+
+    logger.info(
+        "Accepted       : %s",
+        metrics["accepted"]
+    )
+
+    logger.info(
+        "Rejected       : %s",
+        metrics["rejected"]
+    )
+
+    logger.info(
+        "Schema versions: %s",
+        dict(schema_counts)
+    )
+
+    logger.info(
+        "Rejections     : %s",
+        dict(rejection_counts)
+    )
+
+    logger.info(
+        "Run status     : %s",
+        metrics["run_status"]
+    )
+
+    logger.info("=" * 55)
+
+
+# ==================================================
+# STREAMING CONSUMER
 # ==================================================
 
 def run_consumer(max_messages, logger):
 
     logger.info("=" * 55)
-    logger.info("SENSORSTREAM - STREAMING CONSUMER")
+    logger.info("SENSORSTREAM - REAL-TIME STREAMING CONSUMER")
     logger.info("=" * 55)
 
     registry = load_schema_registry()
@@ -637,7 +721,6 @@ def run_consumer(max_messages, logger):
 
     schema_counts = Counter()
     rejection_counts = Counter()
-
     seen_versions = set()
 
     metrics = {
@@ -654,26 +737,46 @@ def run_consumer(max_messages, logger):
 
         "accepted": 0,
 
-        "rejected": 0
+        "rejected": 0,
+
+        "run_status": "running"
     }
+
+    status = "completed"
+
+    save_metrics(
+        metrics,
+        schema_counts,
+        rejection_counts
+    )
 
     try:
 
+        # IMPORTANT:
+        # Bounded mode waits up to 10 seconds for messages.
+        # Continuous mode uses Kafka's default infinite timeout.
+        # Do not pass consumer_timeout_ms=0.
+
+        consumer_options = {
+
+            "bootstrap_servers": [KAFKA_SERVER],
+
+            "group_id": CONSUMER_GROUP,
+
+            "auto_offset_reset": "earliest",
+
+            "enable_auto_commit": False,
+
+            "max_poll_records": 1
+        }
+
+        if max_messages is not None:
+
+            consumer_options["consumer_timeout_ms"] = 10000
+
         consumer = KafkaConsumer(
-
             KAFKA_TOPIC,
-
-            bootstrap_servers=[KAFKA_SERVER],
-
-            group_id=CONSUMER_GROUP,
-
-            auto_offset_reset="earliest",
-
-            enable_auto_commit=False,
-
-            consumer_timeout_ms=10000,
-
-            max_poll_records=1
+            **consumer_options
         )
 
         logger.info(
@@ -686,280 +789,276 @@ def run_consumer(max_messages, logger):
             KAFKA_TOPIC
         )
 
+        if max_messages is None:
+
+            logger.info(
+                "Mode: CONTINUOUS - Press Ctrl+C to stop."
+            )
+
+        else:
+
+            logger.info(
+                "Mode: BOUNDED - Maximum messages: %s",
+                max_messages
+            )
+
         for message in consumer:
 
             metrics["total_consumed"] += 1
 
             raw_payload = ""
 
-            # --------------------------------------
-            # DECODE AND VALIDATE
-            # --------------------------------------
+            # Decode
+            if message.value is None:
 
-            try:
-
-                raw_payload = message.value.decode(
-                    "utf-8"
+                reject_message(
+                    consumer, message, None,
+                    "empty_payload",
+                    "Kafka message contains no payload.",
+                    metrics, schema_counts,
+                    rejection_counts, logger
                 )
 
-                event = json.loads(
-                    raw_payload
-                )
+            else:
 
-                version = validate_event(
-                    event,
-                    registry
-                )
+                try:
 
-                record = normalize_event(
-                    event,
-                    version,
-                    message
-                )
+                    raw_payload = message.value.decode("utf-8")
 
-            except UnicodeDecodeError as error:
+                except UnicodeDecodeError as error:
 
-                category = "invalid_encoding"
-
-                quarantine_event(
-                    message,
-                    message.value.decode(
+                    raw_payload = message.value.decode(
                         "utf-8",
                         errors="replace"
-                    ),
-                    category,
-                    error
-                )
+                    )
 
-                rejection_counts[category] += 1
-                metrics["rejected"] += 1
+                    reject_message(
+                        consumer, message, raw_payload,
+                        "invalid_encoding", error,
+                        metrics, schema_counts,
+                        rejection_counts, logger
+                    )
 
-                logger.error(
-                    "Rejected invalid encoding at offset %s",
-                    message.offset
-                )
+                    raw_payload = None
 
-                commit_message(
-                    consumer,
-                    message
-                )
+                if raw_payload is not None:
 
-                continue
+                    # Parse JSON
+                    try:
 
-            except json.JSONDecodeError as error:
+                        event = json.loads(raw_payload)
 
-                category = "invalid_json"
+                    except json.JSONDecodeError as error:
 
-                quarantine_event(
-                    message,
-                    raw_payload,
-                    category,
-                    error
-                )
+                        reject_message(
+                            consumer, message, raw_payload,
+                            "invalid_json", error,
+                            metrics, schema_counts,
+                            rejection_counts, logger
+                        )
 
-                rejection_counts[category] += 1
-                metrics["rejected"] += 1
+                        event = None
 
-                logger.error(
-                    "Invalid JSON at offset %s: %s",
-                    message.offset,
-                    error
-                )
+                    if event is not None:
 
-                commit_message(
-                    consumer,
-                    message
-                )
+                        # Validate schema
+                        try:
 
-                continue
+                            version = validate_event(
+                                event,
+                                registry
+                            )
 
-            except SchemaValidationError as error:
+                        except SchemaValidationError as error:
 
-                category = "schema_validation_failure"
+                            reject_message(
+                                consumer, message, raw_payload,
+                                "schema_validation_failure", error,
+                                metrics, schema_counts,
+                                rejection_counts, logger
+                            )
 
-                quarantine_event(
-                    message,
-                    raw_payload,
-                    category,
-                    error
-                )
+                            version = None
 
-                rejection_counts[category] += 1
-                metrics["rejected"] += 1
+                        if version is not None:
 
-                logger.error(
-                    "Schema validation failed at offset %s: %s",
-                    message.offset,
-                    error
-                )
+                            # Normalize and transform
+                            try:
 
-                commit_message(
-                    consumer,
-                    message
-                )
+                                record = normalize_event(
+                                    event,
+                                    version,
+                                    message
+                                )
 
-                continue
+                            except DataQualityError as error:
 
-            except DataQualityError as error:
+                                reject_message(
+                                    consumer, message, raw_payload,
+                                    "data_quality_failure", error,
+                                    metrics, schema_counts,
+                                    rejection_counts, logger
+                                )
 
-                category = "data_quality_failure"
+                                record = None
 
-                quarantine_event(
-                    message,
-                    raw_payload,
-                    category,
-                    error
-                )
+                            if record is not None:
 
-                rejection_counts[category] += 1
-                metrics["rejected"] += 1
+                                # Schema change alert
+                                if version not in seen_versions:
 
-                logger.error(
-                    "Data quality failure at offset %s: %s",
-                    message.offset,
-                    error
-                )
+                                    emit_alert(
+                                        alert_type="SCHEMA_VERSION_DETECTED",
+                                        severity="INFO",
+                                        message=(
+                                            f"New schema version V{version} detected"
+                                        ),
+                                        details={
+                                            "schema_version": version,
+                                            "topic": message.topic,
+                                            "partition": message.partition,
+                                            "offset": message.offset
+                                        }
+                                    )
 
-                commit_message(
-                    consumer,
-                    message
-                )
+                                    seen_versions.add(version)
 
-                continue
+                                    logger.info(
+                                        "SCHEMA_CHANGE: First observed schema version V%s",
+                                        version
+                                    )
 
-            # --------------------------------------
-            # SCHEMA CHANGE MONITORING
-            # --------------------------------------
+                                # Store before committing offset
+                                store_record(
+                                    connection,
+                                    record
+                                )
 
-            if version not in seen_versions:
+                                commit_message(
+                                    consumer,
+                                    message
+                                )
 
-                logger.info(
-                    "SCHEMA_CHANGE: First observed schema version V%s",
-                    version
-                )
+                                metrics["accepted"] += 1
+                                schema_counts[version] += 1
 
-                seen_versions.add(version)
+                                logger.info(
+                                    "PROCESSED | V%s | Device: %s | Offset: %s",
+                                    version,
+                                    record["device_id"],
+                                    message.offset
+                                )
 
-                emit_alert(
-                    alert_type="SCHEMA_VERSION_DETECTED",
-                    severity="INFO",
-                    message=(
-                        f"New schema version V{version} detected"
-                    ),
-                    details={
-                        "schema_version": version,
-                        "topic": message.topic,
-                        "partition": message.partition,
-                        "offset": message.offset
-                    }
-                )
+                                # Update live metrics
+                                save_metrics(
+                                    metrics,
+                                    schema_counts,
+                                    rejection_counts
+                                )
 
-            # --------------------------------------
-            # STORE VALID RECORD
-            # --------------------------------------
+                                # Periodic Parquet export
+                                if (
+                                    metrics["accepted"] % EXPORT_EVERY == 0
+                                ):
 
-            store_record(
-                connection,
-                record
-            )
+                                    export_parquet(
+                                        connection,
+                                        logger
+                                    )
 
-            # Commit only after storage succeeds
-            commit_message(
-                consumer,
-                message
-            )
-
-            metrics["accepted"] += 1
-            schema_counts[version] += 1
-
-            logger.info(
-                "PROCESSED | V%s | Device: %s | Offset: %s",
-                version,
-                record["device_id"],
-                message.offset
-            )
-
-            if metrics["total_consumed"] >= max_messages:
+            # Stop only when a bounded limit is reached
+            if (
+                max_messages is not None
+                and metrics["total_consumed"] >= max_messages
+            ):
                 break
 
-        # ------------------------------------------
-        # EXPORT RESULTS AND SAVE METRICS
-        # ------------------------------------------
+    except KeyboardInterrupt:
 
-        export_parquet(
-            connection,
-            logger
-        )
-
-        save_metrics(
-            metrics,
-            schema_counts,
-            rejection_counts
-        )
-
-        # ------------------------------------------
-        # SUMMARY
-        # ------------------------------------------
-
-        logger.info("=" * 55)
-        logger.info("INGESTION SUMMARY")
-        logger.info("=" * 55)
+        status = "stopped"
 
         logger.info(
-            "Total consumed : %s",
-            metrics["total_consumed"]
+            "Shutdown requested. Preparing final snapshot."
         )
 
-        logger.info(
-            "Accepted       : %s",
-            metrics["accepted"]
+    except Exception:
+
+        status = "failed"
+
+        logger.exception(
+            "Unexpected consumer failure."
         )
 
-        logger.info(
-            "Rejected       : %s",
-            metrics["rejected"]
-        )
-
-        logger.info(
-            "Schema versions: %s",
-            dict(schema_counts)
-        )
-
-        logger.info(
-            "Rejections     : %s",
-            dict(rejection_counts)
-        )
-
-        logger.info("=" * 55)
+        raise
 
     finally:
 
         if consumer is not None:
             consumer.close()
 
+        try:
+
+            export_parquet(
+                connection,
+                logger
+            )
+
+        except Exception:
+
+            status = "failed"
+
+            logger.exception(
+                "Final Parquet export failed."
+            )
+
+        save_metrics(
+            metrics,
+            schema_counts,
+            rejection_counts,
+            status=status
+        )
+
+        log_summary(
+            metrics,
+            schema_counts,
+            rejection_counts,
+            logger
+        )
+
         connection.close()
+
+        logger.info(
+            "SensorStream consumer stopped. Status: %s",
+            status
+        )
 
 
 # ==================================================
-# COMMAND LINE INTERFACE
+# COMMAND LINE
 # ==================================================
 
 def main():
 
     parser = argparse.ArgumentParser(
-        description="SensorStream Kafka Streaming Consumer"
+        description="SensorStream Real-Time Kafka Consumer"
     )
 
     parser.add_argument(
         "--max-messages",
         type=int,
-        default=12,
-        help="Maximum number of messages to process"
+        default=None,
+        help=(
+            "Maximum messages to consume. "
+            "Omit for continuous streaming."
+        )
     )
 
     args = parser.parse_args()
 
-    if args.max_messages < 1:
+    if (
+        args.max_messages is not None
+        and args.max_messages < 1
+    ):
 
         parser.error(
             "--max-messages must be at least 1"
